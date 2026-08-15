@@ -256,35 +256,39 @@
       pinyinToggle.textContent = hidden ? "🔤 显示拼音" : "🔤 隐藏拼音";
     });
 
-    // 朗读功能（Web Speech API）
-    const synth = window.speechSynthesis;
-    let utter = null;
-    let isReading = false;
-
+    // 朗读功能（edge-tts 微软 Neural 语音）
     function setReading(state) {
-      isReading = state;
       playBtn.disabled = state;
       stopBtn.disabled = !state;
+      playBtn.textContent = state ? "🔊 朗读中…" : "🔊 朗读";
     }
 
-    playBtn.addEventListener("click", () => {
-      if (!synth) {
-        alert("您的浏览器不支持语音朗读功能～");
-        return;
+    // 构建详情页朗读文本
+    function buildDetailText() {
+      const parts = [];
+      parts.push(poem.title);
+      parts.push(poem.dynasty + "代，" + poem.author);
+      parts.push(plainText(poem));
+      parts.push("白话翻译。" + poem.translation);
+      if (poem.keywords.length) {
+        parts.push("重点字词。" + poem.keywords.map(k => k.word + "，" + k.meaning).join("。"));
       }
-      synth.cancel();
-      utter = new SpeechSynthesisUtterance(plainText(poem) + "。" + poem.translation);
-      utter.lang = "zh-CN";
-      utter.rate = 0.85;
-      utter.pitch = 1.05;
-      utter.onend = () => setReading(false);
-      utter.onerror = () => setReading(false);
-      synth.speak(utter);
+      parts.push("作者介绍。" + poem.authorInfo);
+      parts.push("创作背景。" + poem.background);
+      return parts.join("。");
+    }
+
+    playBtn.addEventListener("click", async () => {
+      ttsPlayer.stop();
       setReading(true);
+      ttsPlayer.onStart = () => setReading(true);
+      ttsPlayer.onEnd = () => setReading(false);
+      await ttsPlayer._speak(buildDetailText());
+      setReading(false);
     });
 
     stopBtn.addEventListener("click", () => {
-      synth.cancel();
+      ttsPlayer.stop();
       setReading(false);
     });
   }
@@ -303,57 +307,78 @@
     return parts.join(" ");
   }
 
-  // 生字朗读器：支持单字朗读与队列连续朗读
-  const charReader = {
-    synth: window.speechSynthesis,
+  // 通用 TTS 播放器（基于 edge-tts，回退到 Web Speech API）
+  const ttsPlayer = {
+    audio: null,
     queue: [],
     idx: 0,
     playing: false,
     onStart: null,
     onEnd: null,
     onItem: null,
-    play(list) {
+
+    async _speak(text) {
+      try {
+        const resp = await fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ text, voice: "zh-CN-XiaoxiaoNeural", rate: "-10%", pitch: "+0Hz" })
+        });
+        if (!resp.ok) throw new Error("TTS失败");
+        const blob = await resp.blob();
+        const url = URL.createObjectURL(blob);
+        return await new Promise((resolve, reject) => {
+          this.audio = new Audio(url);
+          this.audio.onended = () => { URL.revokeObjectURL(url); resolve(); };
+          this.audio.onerror = () => { URL.revokeObjectURL(url); reject(new Error("播放失败")); };
+          this.audio.play().catch(reject);
+        });
+      } catch (e) {
+        // 回退到 Web Speech API
+        const synth = window.speechSynthesis;
+        if (synth) {
+          return await new Promise((resolve) => {
+            const u = new SpeechSynthesisUtterance(text);
+            u.lang = "zh-CN";
+            u.rate = 0.85;
+            u.onend = resolve;
+            u.onerror = resolve;
+            synth.speak(u);
+          });
+        }
+      }
+    },
+
+    async play(list) {
       this.stop();
       this.queue = list;
       this.idx = 0;
       this.playing = true;
       if (this.onStart) this.onStart();
-      this._next();
-    },
-    _next() {
-      if (!this.playing || this.idx >= this.queue.length) {
-        this.playing = false;
-        if (this.onEnd) this.onEnd();
-        return;
+      while (this.playing && this.idx < this.queue.length) {
+        const item = this.queue[this.idx];
+        if (this.onItem) this.onItem(this.idx);
+        await this._speak(item.text);
+        this.idx++;
+        if (this.playing) await new Promise(r => setTimeout(r, 300));
       }
-      const item = this.queue[this.idx];
-      if (this.onItem) this.onItem(this.idx);
-      const u = new SpeechSynthesisUtterance(item.text);
-      u.lang = "zh-CN";
-      u.rate = 0.8;
-      u.pitch = 1.05;
-      const self = this;
-      u.onend = () => { self.idx++; setTimeout(() => self._next(), 300); };
-      u.onerror = () => { self.idx++; setTimeout(() => self._next(), 300); };
-      this.synth.speak(u);
+      this.playing = false;
+      if (this.onEnd) this.onEnd();
     },
+
     stop() {
       this.playing = false;
-      if (this.synth) this.synth.cancel();
+      if (this.audio) { this.audio.pause(); this.audio = null; }
+      window.speechSynthesis.cancel();
       this.queue = [];
       this.idx = 0;
     }
   };
 
   // 单个字词朗读
-  function speakOne(text) {
-    if (!charReader.synth) { alert("您的浏览器不支持语音朗读功能～"); return; }
-    charReader.stop();
-    const u = new SpeechSynthesisUtterance(text);
-    u.lang = "zh-CN";
-    u.rate = 0.8;
-    u.pitch = 1.05;
-    charReader.synth.speak(u);
+  async function speakOne(text) {
+    ttsPlayer.stop();
+    await ttsPlayer._speak(text);
   }
 
   function renderCharGrid() {
@@ -411,23 +436,22 @@
         $$(".char-card").forEach((el, i) => el.classList.toggle("reading", i === idx));
       };
       const clearHighlight = () => $$(".char-card").forEach(el => el.classList.remove("reading"));
-      charReader.onStart = () => {
+      ttsPlayer.onStart = () => {
         readAllBtn.disabled = true;
         stopAllBtn.disabled = false;
       };
-      charReader.onEnd = () => {
+      ttsPlayer.onEnd = () => {
         readAllBtn.disabled = false;
         stopAllBtn.disabled = true;
         clearHighlight();
       };
-      charReader.onItem = (idx) => highlight(idx);
+      ttsPlayer.onItem = (idx) => highlight(idx);
       readAllBtn.addEventListener("click", () => {
-        if (!charReader.synth) { alert("您的浏览器不支持语音朗读功能～"); return; }
         // 依次朗读「字词 + 释义」
-        charReader.play(cards.map(c => ({ text: c.word + "。" + c.meaning })));
+        ttsPlayer.play(cards.map(c => ({ text: c.word + "。" + c.meaning })));
       });
       stopAllBtn.addEventListener("click", () => {
-        charReader.stop();
+        ttsPlayer.stop();
         readAllBtn.disabled = false;
         stopAllBtn.disabled = true;
         clearHighlight();
