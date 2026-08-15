@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>可乐学古诗 · 小学生古诗学习乐园</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E📚%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <!-- 顶部导航 -->
+  <header class="topbar">
+    <div class="brand" id="brandHome">
+      <span class="logo">📚</span>
+      <span class="brand-name">可乐学古诗</span>
+    </div>
+    <nav class="tabs">
+      <button class="tab active" data-tab="browse">古诗浏览</button>
+      <button class="tab" data-tab="learn">古诗学习</button>
+      <button class="tab" data-tab="record">学习记录</button>
+      <button class="tab" data-tab="characters">生字学习</button>
+      <button class="tab" data-tab="recite">背诵自测</button>
+    </nav>
+  </header>
+
+  <!-- 古诗浏览区 -->
+  <main id="browseView" class="view active">
+    <!-- 搜索栏 -->
+    <section class="search-bar">
+      <input type="text" id="searchInput" placeholder="🔍 搜索诗名、作者或诗句…" autocomplete="off">
+      <div class="filters" id="categoryFilters"></div>
+    </section>
+
+    <!-- 古诗列表 -->
+    <section class="poem-list" id="poemList"></section>
+  </main>
+
+  <!-- 古诗详情区 -->
+  <main id="detailView" class="view">
+    <button class="back-btn" id="backBtn">← 返回列表</button>
+    <article class="poem-detail" id="poemDetail"></article>
+  </main>
+
+  <!-- 古诗学习区 -->
+  <main id="learnView" class="view"></main>
+
+  <!-- 生字学习区 -->
+  <main id="charactersView" class="view">
+    <div class="page-head">
+      <h2>✏️ 生字学习</h2>
+      <p class="hint">点击卡片翻转，学习古诗中的重点字词</p>
+      <div class="char-toolbar">
+        <button class="read-btn play" id="readAllChars">🔊 朗读本页字词</button>
+        <button class="read-btn stop" id="stopAllChars" disabled>⏹ 停止</button>
+      </div>
+    </div>
+    <section class="char-grid" id="charGrid"></section>
+  </main>
+
+  <!-- 背诵自测区 -->
+  <main id="reciteView" class="view">
+    <div class="page-head">
+      <h2>🎯 背诵自测</h2>
+      <p class="hint">根据提示填空，检验你的背诵成果！</p>
+    </div>
+    <section class="recite-box" id="reciteBox"></section>
+  </main>
+
+  <!-- 学习记录区 -->
+  <main id="recordView" class="view">
+    <div class="page-head">
+      <h2>📋 学习记录</h2>
+      <p class="hint">按年级查看古诗学习进度，全部答对算「已掌握」，否则为「学习中」</p>
+    </div>
+    <div class="record-summary" id="recordSummary"></div>
+    <div class="record-grade-tabs" id="recordGradeTabs"></div>
+    <section class="record-list" id="recordList"></section>
+  </main>
+
+  <footer class="footer">
+    <p>可乐学古诗 · 让孩子在诗意中成长 🌸</p>
+  </footer>
+
+  <script src="poems-data.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
