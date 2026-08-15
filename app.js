@@ -157,7 +157,7 @@
     wrap.innerHTML = "";
     list.forEach(poem => {
       const card = document.createElement("div");
-      card.className = "poem-card";
+      card.className = "poem-card grade-" + poem.grade;
       const status = recordStore.get(poem.id);
       let badge = "";
       if (status === "completed") badge = `<span class="card-badge done">✅ 已掌握</span>`;
