@@ -447,6 +447,20 @@
       };
       ttsPlayer.onItem = (idx) => highlight(idx);
       readAllBtn.addEventListener("click", () => {
+        // 立即更新按钮状态（不依赖可能被覆盖的全局回调）
+        readAllBtn.disabled = true;
+        stopAllBtn.disabled = false;
+        // 重新绑定本页回调，防止被详情页朗读覆盖
+        ttsPlayer.onStart = () => {
+          readAllBtn.disabled = true;
+          stopAllBtn.disabled = false;
+        };
+        ttsPlayer.onEnd = () => {
+          readAllBtn.disabled = false;
+          stopAllBtn.disabled = true;
+          clearHighlight();
+        };
+        ttsPlayer.onItem = (idx) => highlight(idx);
         // 依次朗读「字词 + 释义」
         ttsPlayer.play(cards.map(c => ({ text: c.word + "。" + c.meaning })));
       });
@@ -525,10 +539,370 @@
           ${POEMS.map(p => `<option value="${p.id}">${p.title} · ${p.author}</option>`).join("")}
         </select>
         <button class="quiz-btn submit" id="learnStart">开始学习</button>
+        <button class="quiz-btn next" id="learnVoice">🎤 语音背诵</button>
       </div>
       <div id="learnArea"></div>
     `;
     $("#learnStart").addEventListener("click", startLearn);
+    $("#learnVoice").addEventListener("click", startVoiceRecite);
+  }
+
+  /* ---------- 语音背诵（服务器端 Vosk 识别，无需联网 Google） ---------- */
+  let voiceState = {
+    stream: null,
+    audioContext: null,
+    source: null,
+    processor: null,
+    analyser: null,
+    levelTimer: null,
+    recording: false,
+    pcmChunks: []  // 存储 PCM Float32 数据块
+  };
+
+  // 停止录音并释放资源
+  function stopRecording() {
+    voiceState.recording = false;
+    if (voiceState.levelTimer) {
+      cancelAnimationFrame(voiceState.levelTimer);
+      voiceState.levelTimer = null;
+    }
+    if (voiceState.processor) {
+      try { voiceState.processor.disconnect(); } catch (e) {}
+      voiceState.processor = null;
+    }
+    if (voiceState.source) {
+      try { voiceState.source.disconnect(); } catch (e) {}
+      voiceState.source = null;
+    }
+    if (voiceState.analyser) {
+      try { voiceState.analyser.disconnect(); } catch (e) {}
+      voiceState.analyser = null;
+    }
+    if (voiceState.audioContext) {
+      try { voiceState.audioContext.close(); } catch (e) {}
+      voiceState.audioContext = null;
+    }
+    if (voiceState.stream) {
+      voiceState.stream.getTracks().forEach(t => t.stop());
+      voiceState.stream = null;
+    }
+  }
+
+  // 将 PCM Float32 数据编码为 WAV (16-bit PCM, 单声道)
+  function encodeWAV(samples, sampleRate) {
+    const buffer = new ArrayBuffer(44 + samples.length * 2);
+    const view = new DataView(buffer);
+
+    // WAV 文件头
+    const writeString = (offset, str) => {
+      for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+    };
+    writeString(0, "RIFF");
+    view.setUint32(4, 36 + samples.length * 2, true);
+    writeString(8, "WAVE");
+    writeString(12, "fmt ");
+    view.setUint32(16, 16, true);          // fmt chunk size
+    view.setUint16(20, 1, true);           // PCM format
+    view.setUint16(22, 1, true);           // 单声道
+    view.setUint32(24, sampleRate, true);  // 采样率
+    view.setUint32(28, sampleRate * 2, true); // 字节率
+    view.setUint16(32, 2, true);           // 块对齐
+    view.setUint16(34, 16, true);          // 位深
+    writeString(36, "data");
+    view.setUint32(40, samples.length * 2, true);
+
+    // 写入 PCM 样本（Float32 转 Int16）
+    let offset = 44;
+    for (let i = 0; i < samples.length; i++) {
+      const s = Math.max(-1, Math.min(1, samples[i]));
+      view.setInt16(offset, s < 0 ? s * 0x8000 : s * 0x7FFF, true);
+      offset += 2;
+    }
+    return new Blob([buffer], { type: "audio/wav" });
+  }
+
+  function startVoiceRecite() {
+    const id = parseInt($("#learnSelect").value, 10);
+    const poem = POEMS.find(p => p.id === id);
+    if (!poem) return;
+
+    // 先停止可能正在进行的录音
+    stopRecording();
+
+    const area = $("#learnArea");
+    // 目标文本：作者 + 题目 + 诗句
+    const targetText = poem.author + poem.title + poem.lines.map(line => line.map(c => c[0]).join("")).join("");
+
+    area.innerHTML = `
+      <div class="learn-card voice-card">
+        <div class="voice-header">
+          <h3>🎤 语音背诵《${poem.title}》</h3>
+          <p class="voice-target">请大声背诵这首古诗（作者 + 题目 + 诗句），背完后点击「停止录音」</p>
+        </div>
+        <div class="voice-status" id="voiceStatus">
+          <span class="voice-icon">🎤</span>
+          <span class="voice-hint">点击下方按钮开始录音，然后背诵古诗</span>
+        </div>
+        <div class="voice-meter-wrap" id="voiceMeterWrap" style="display:none;">
+          <div class="voice-meter-label">麦克风音量</div>
+          <div class="voice-meter-bar"><div class="voice-meter-fill" id="voiceMeterFill"></div></div>
+        </div>
+        <div class="voice-recognized" id="voiceRecognized"></div>
+        <div class="voice-result" id="voiceResult"></div>
+        <div class="voice-actions">
+          <button class="quiz-btn submit" id="voiceStart">🔴 开始录音</button>
+          <button class="quiz-btn next" id="voiceStop" disabled>⏹ 停止录音</button>
+          <button class="quiz-btn next" id="voiceBack">← 返回学习</button>
+        </div>
+      </div>
+    `;
+
+    const startBtn = $("#voiceStart");
+    const stopBtn = $("#voiceStop");
+    const statusEl = $("#voiceStatus");
+    const recognizedEl = $("#voiceRecognized");
+    const resultEl = $("#voiceResult");
+    const meterWrap = $("#voiceMeterWrap");
+    const meterFill = $("#voiceMeterFill");
+
+    // 启动音量可视化
+    function startLevelMeter() {
+      const data = new Uint8Array(voiceState.analyser.frequencyBinCount);
+      const update = () => {
+        if (!voiceState.analyser || !voiceState.recording) return;
+        voiceState.analyser.getByteFrequencyData(data);
+        let sum = 0;
+        for (let i = 0; i < data.length; i++) sum += data[i];
+        const avg = sum / data.length;
+        const level = Math.min(100, Math.round(avg * 2.5));
+        meterFill.style.width = level + "%";
+        if (level > 15) meterFill.classList.add("active");
+        else meterFill.classList.remove("active");
+        voiceState.levelTimer = requestAnimationFrame(update);
+      };
+      update();
+    }
+
+    // 开始录音
+    startBtn.addEventListener("click", async () => {
+      recognizedEl.innerHTML = "";
+      resultEl.innerHTML = "";
+      startBtn.disabled = true;
+      statusEl.innerHTML = `<span class="voice-icon listening">🎤</span><span class="voice-hint">正在请求麦克风权限…</span>`;
+
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,       // 强制单声道
+            sampleRate: 16000      // 16kHz 采样率，匹配 vosk 模型
+          }
+        });
+        voiceState.stream = stream;
+        voiceState.pcmChunks = [];
+
+        // 创建 AudioContext（指定采样率 16kHz）
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        voiceState.audioContext = new AudioCtx({ sampleRate: 16000 });
+        // 如果浏览器忽略 sampleRate 参数，用实际值
+        const actualSampleRate = voiceState.audioContext.sampleRate;
+        console.log("[Voice] AudioContext 采样率:", actualSampleRate);
+
+        voiceState.source = voiceState.audioContext.createMediaStreamSource(stream);
+        voiceState.analyser = voiceState.audioContext.createAnalyser();
+        voiceState.analyser.fftSize = 256;
+        voiceState.source.connect(voiceState.analyser);
+
+        // 用 ScriptProcessorNode 录制 PCM（4096 样本缓冲）
+        const bufferSize = 4096;
+        voiceState.processor = voiceState.audioContext.createScriptProcessor(bufferSize, 1, 1);
+        voiceState.processor.onaudioprocess = (e) => {
+          if (!voiceState.recording) return;
+          const input = e.inputBuffer.getChannelData(0);
+          // 复制一份数据（原缓冲会被复用）
+          voiceState.pcmChunks.push(new Float32Array(input));
+        };
+        voiceState.source.connect(voiceState.processor);
+        voiceState.processor.connect(voiceState.audioContext.destination);
+
+        // 启动录音
+        voiceState.recording = true;
+        stopBtn.disabled = false;
+        meterWrap.style.display = "block";
+        startLevelMeter();
+        statusEl.innerHTML = `<span class="voice-icon listening">🔴</span><span class="voice-hint">录音中…请大声背诵</span>`;
+        console.log("[Voice] 录音已启动, 采样率:", actualSampleRate);
+
+      } catch (micErr) {
+        console.error("[Voice] 麦克风获取失败:", micErr);
+        startBtn.disabled = false;
+        let hint = "麦克风获取失败";
+        if (micErr.name === "NotAllowedError" || micErr.name === "PermissionDeniedError") {
+          hint = "麦克风权限被拒绝。请点击浏览器地址栏左侧的锁/麦克风图标，允许麦克风权限后重试";
+        } else if (micErr.name === "NotFoundError" || micErr.name === "DevicesNotFoundError") {
+          hint = "未检测到麦克风设备，请检查麦克风是否已连接";
+        } else if (micErr.name === "NotReadableError") {
+          hint = "麦克风被其他程序占用，请关闭占用麦克风的程序后重试";
+        } else {
+          hint = "麦克风获取失败：" + (micErr.message || micErr.name);
+        }
+        statusEl.innerHTML = `<span class="voice-icon">⚠️</span><span class="voice-hint">${hint}</span>`;
+      }
+    });
+
+    // 停止录音并上传识别
+    stopBtn.addEventListener("click", async () => {
+      if (!voiceState.recording) return;
+      voiceState.recording = false;
+      stopBtn.disabled = true;
+      statusEl.innerHTML = `<span class="voice-icon listening">⏳</span><span class="voice-hint">录音结束，正在识别…</span>`;
+      meterFill.style.width = "0%";
+      meterFill.classList.remove("active");
+
+      const sampleRate = voiceState.audioContext ? voiceState.audioContext.sampleRate : 16000;
+
+      // 合并 PCM 数据
+      const totalLength = voiceState.pcmChunks.reduce((acc, c) => acc + c.length, 0);
+      console.log("[Voice] PCM 样本数:", totalLength, "采样率:", sampleRate);
+
+      if (totalLength < sampleRate * 0.5) {  // 少于 0.5 秒
+        statusEl.innerHTML = `<span class="voice-icon">⚠️</span><span class="voice-hint">录音太短，请大声背诵后重试</span>`;
+        startBtn.disabled = false;
+        stopRecording();
+        return;
+      }
+
+      const pcmData = new Float32Array(totalLength);
+      let offset = 0;
+      for (const chunk of voiceState.pcmChunks) {
+        pcmData.set(chunk, offset);
+        offset += chunk.length;
+      }
+
+      // 如果采样率不是 16kHz，需要重采样（简单线性插值）
+      let finalData = pcmData;
+      let finalRate = sampleRate;
+      if (sampleRate !== 16000) {
+        const ratio = 16000 / sampleRate;
+        const newLength = Math.round(totalLength * ratio);
+        finalData = new Float32Array(newLength);
+        for (let i = 0; i < newLength; i++) {
+          const srcIdx = i / ratio;
+          const idx1 = Math.floor(srcIdx);
+          const idx2 = Math.min(idx1 + 1, totalLength - 1);
+          const frac = srcIdx - idx1;
+          finalData[i] = pcmData[idx1] * (1 - frac) + pcmData[idx2] * frac;
+        }
+        finalRate = 16000;
+        console.log("[Voice] 重采样到 16kHz, 新样本数:", newLength);
+      }
+
+      // 编码为 WAV
+      const wavBlob = encodeWAV(finalData, finalRate);
+      console.log("[Voice] WAV 大小:", wavBlob.size, "字节");
+
+      // 释放录音资源
+      stopRecording();
+
+      try {
+        const resp = await fetch("/api/asr", {
+          method: "POST",
+          headers: { "Content-Type": "audio/wav" },
+          body: wavBlob
+        });
+
+        if (!resp.ok) {
+          const errData = await resp.json().catch(() => ({}));
+          throw new Error(errData.error || `服务器错误 ${resp.status}`);
+        }
+
+        const data = await resp.json();
+        const text = data.text || "";
+        console.log("[Voice] 识别结果:", text);
+
+        // 显示识别内容
+        const clean = (s) => s.replace(/[，。、！？\s,.\!?;；：:""''""']/g, "");
+        const cleanText = clean(text);
+        if (cleanText) {
+          recognizedEl.innerHTML = `<div class="recognized-label">识别内容：</div><div class="recognized-text">${cleanText}</div>`;
+        } else {
+          recognizedEl.innerHTML = `<div class="recognized-label">识别内容：</div><div class="recognized-text placeholder">（未识别到内容）</div>`;
+        }
+
+        statusEl.innerHTML = `<span class="voice-icon">✅</span><span class="voice-hint">识别完成，正在比对…</span>`;
+        compareVoiceResult(text, targetText, poem, resultEl);
+
+      } catch (err) {
+        console.error("[Voice] 识别失败:", err);
+        statusEl.innerHTML = `<span class="voice-icon">⚠️</span><span class="voice-hint">识别失败：${err.message}</span>`;
+      }
+
+      startBtn.disabled = false;
+    });
+
+    // 返回学习
+    $("#voiceBack").addEventListener("click", () => {
+      stopRecording();
+      startLearn();
+    });
+  }
+
+  // 语音背诵结果比对
+  function compareVoiceResult(finalText, targetText, poem, resultEl) {
+    const clean = (s) => s.replace(/[，。、！？\s,.\!?;；：:""''""']/g, "");
+    const recognized = clean(finalText);
+    const target = clean(targetText);
+
+    if (!recognized) {
+      resultEl.innerHTML = `<div class="voice-result wrong">没有识别到语音内容，请重试～</div>`;
+      return;
+    }
+
+    if (recognized === target) {
+      const cheers = ["🏆 太棒了！一字不差背对了！", "🌟 厉害！背诵小达人！", "🎉 完美！给你点赞！"];
+      resultEl.innerHTML = `<div class="voice-result correct">${cheers[Math.floor(Math.random() * cheers.length)]}</div>`;
+      recordStore.set(poem.id, "completed");
+    } else {
+      // 找出差异
+      const diffs = findDiff(recognized, target);
+      resultEl.innerHTML = `
+        <div class="voice-result wrong">
+          💡 还差一点点，再试一次吧！<br>
+          <span class="diff-detail">共 ${diffs.wrongCount} 处不同</span>
+        </div>
+        <div class="voice-compare">
+          <div class="compare-row"><span class="compare-label">你背的：</span><span class="compare-text">${diffs.recognizedHTML}</span></div>
+          <div class="compare-row"><span class="compare-label">正确的：</span><span class="compare-text">${diffs.targetHTML}</span></div>
+        </div>
+      `;
+      recordStore.set(poem.id, "learning");
+    }
+  }
+
+  // 比对两段文本，标记差异（逐字高亮）
+  function findDiff(recognized, target) {
+    const recChars = recognized.split("");
+    const tgtChars = target.split("");
+    const maxLen = Math.max(recChars.length, tgtChars.length);
+    let wrongCount = 0;
+    let recHTML = "";
+    let tgtHTML = "";
+
+    for (let i = 0; i < maxLen; i++) {
+      const r = recChars[i] || "";
+      const t = tgtChars[i] || "";
+      if (r === t) {
+        recHTML += `<span class="char-ok">${r}</span>`;
+        tgtHTML += `<span class="char-ok">${t}</span>`;
+      } else {
+        wrongCount++;
+        if (r) recHTML += `<span class="char-wrong">${r}</span>`;
+        if (t) tgtHTML += `<span class="char-wrong">${t}</span>`;
+      }
+    }
+    return { wrongCount, recognizedHTML: recHTML, targetHTML: tgtHTML };
   }
 
   function startLearn() {
